@@ -5,7 +5,7 @@ Streamlit UI with three tabs: Issues, Softwares, Sources.
 - **Softwares:** loads `GET /sboms` from the SBOM API and shows one row per application
   (supplier, author, component count, ecosystems, licenses, timestamps), plus a filterable component list.
 - **Sources:** catalogue of security-issue sources (CISA KEV, NVD, GitHub Advisories, EUVD, CERT-Bund, CIRCL) and the live CISA KEV catalogue with filter.
-- **Issues:** mockup of security issue cards (sample data in `issues.py`) with search, filters and sorting.
+- **Issues:** security findings from `GET /security-report` (latest report: executive summary, finding cards with search, filters and sorting).
 
 ## Run
 ```bash

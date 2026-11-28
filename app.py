@@ -122,7 +122,7 @@ except (requests.RequestException, ValueError) as exc:
 
 with tab_issues:
     st.subheader("Issues")
-    render_issues()
+    render_issues(API_URL, TIMEOUT)
 
 with tab_software:
     st.subheader("Softwares")
