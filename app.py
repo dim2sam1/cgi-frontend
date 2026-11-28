@@ -1,5 +1,8 @@
 """Simple Streamlit UI: Issues, Softwares, Sources."""
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -14,14 +17,36 @@ TIMEOUT = 90  # Render free instances can take a while to wake up
 st.set_page_config(page_title="CGI SBOM Overview", layout="wide")
 
 
-@st.cache_data(ttl=60, show_spinner="Loading SBOMs from the API ...")
-def load_sboms(base_url):
-    """Return (list of SBOM entries, fetch time). Accepts a plain array or {count, sboms}."""
+SBOM_TTL = 60  # seconds before a finished SBOM fetch is refreshed
+
+
+def fetch_sboms(base_url):
+    """Return (list of SBOM entries, fetch time). Accepts a plain array or {count, sboms}.
+    Runs in a background thread, so it must not call Streamlit."""
     response = requests.get(f"{base_url}/sboms", timeout=TIMEOUT)
     response.raise_for_status()
     payload = response.json()
     entries = payload.get("sboms", []) if isinstance(payload, dict) else payload
     return entries, datetime.now(timezone.utc)
+
+
+@st.cache_resource
+def sbom_loader():
+    """Shared across sessions and reruns: one executor and the running/finished fetch per URL."""
+    return {"executor": ThreadPoolExecutor(max_workers=2), "lock": threading.Lock(), "jobs": {}}
+
+
+def sbom_future(base_url, refresh=False):
+    """Start the SBOM fetch in the background (unless a fresh or running one exists) and return its future."""
+    loader = sbom_loader()
+    with loader["lock"]:
+        job = loader["jobs"].get(base_url)
+        stale = job and job["future"].done() and (
+            time.time() - job["started"] > SBOM_TTL or job["future"].exception() is not None)
+        if refresh or job is None or stale:
+            job = {"future": loader["executor"].submit(fetch_sboms, base_url), "started": time.time()}
+            loader["jobs"][base_url] = job
+        return job["future"]
 
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -113,43 +138,13 @@ def component_rows(entry):
 st.title("CGI SBOM Overview")
 tab_issues, tab_software, tab_sources = st.tabs(["Issues", "Softwares", "Sources"])
 
-error = None
-entries, fetched_at = [], None
-try:
-    entries, fetched_at = load_sboms(API_URL)
-except (requests.RequestException, ValueError) as exc:
-    error = str(exc)
-
+# 1. Security report first (blocking, it is the landing tab)
 with tab_issues:
     st.subheader("Issues")
     render_issues(API_URL, TIMEOUT)
 
-with tab_software:
-    st.subheader("Softwares")
-    if error:
-        st.error(f"Could not load SBOMs from {API_URL}/sboms: {error}")
-    elif not entries:
-        st.warning("The API returned no SBOMs.")
-    else:
-        left, right = st.columns([5, 1])
-        left.caption(f"{len(entries)} SBOMs from {API_URL}/sboms, fetched "
-                     f"{fetched_at.strftime('%Y-%m-%d %H:%M:%S')} UTC")
-        if right.button("Reload data"):
-            load_sboms.clear()
-            st.rerun()
-        apps = pd.DataFrame([application_row(e) for e in entries])
-        st.dataframe(apps, width="stretch", hide_index=True)
-
-        labels = [f"{e.get('name')} {e.get('version')}" for e in entries]
-        chosen = st.selectbox("Show components of", labels)
-        comps = pd.DataFrame(component_rows(entries[labels.index(chosen)]))
-        query = st.text_input("Filter components (name, group, supplier, license)")
-        if query and not comps.empty:
-            mask = comps.drop(columns=["Has CPE"]).astype(str).apply(
-                lambda col: col.str.contains(query, case=False, regex=False)).any(axis=1)
-            comps = comps[mask]
-        st.caption(f"{len(comps)} components")
-        st.dataframe(comps, width="stretch", hide_index=True)
+# 2. Then start the SBOM fetch in the background; the Sources tab renders meanwhile
+sboms = sbom_future(API_URL)
 
 with tab_sources:
     st.subheader("Sources")
@@ -189,3 +184,37 @@ with tab_sources:
                    f"{kev_fetched.strftime('%Y-%m-%d %H:%M:%S')} UTC.")
         st.dataframe(frame.head(200), width="stretch", hide_index=True,
                      column_config={"Details": st.column_config.LinkColumn("Details", display_text="NVD")})
+
+# 3. SBOMs last: wait for the background fetch only after everything else is on screen
+with tab_software:
+    st.subheader("Softwares")
+    error, entries, fetched_at = None, [], None
+    with st.spinner("Loading SBOMs from the API in the background ..."):
+        try:
+            entries, fetched_at = sboms.result()
+        except (requests.RequestException, ValueError) as exc:
+            error = str(exc)
+    if error:
+        st.error(f"Could not load SBOMs from {API_URL}/sboms: {error}")
+    elif not entries:
+        st.warning("The API returned no SBOMs.")
+    else:
+        left, right = st.columns([5, 1])
+        left.caption(f"{len(entries)} SBOMs from {API_URL}/sboms, fetched "
+                     f"{fetched_at.strftime('%Y-%m-%d %H:%M:%S')} UTC")
+        if right.button("Reload data"):
+            sbom_future(API_URL, refresh=True)
+            st.rerun()
+        apps = pd.DataFrame([application_row(e) for e in entries])
+        st.dataframe(apps, width="stretch", hide_index=True)
+
+        labels = [f"{e.get('name')} {e.get('version')}" for e in entries]
+        chosen = st.selectbox("Show components of", labels)
+        comps = pd.DataFrame(component_rows(entries[labels.index(chosen)]))
+        query = st.text_input("Filter components (name, group, supplier, license)")
+        if query and not comps.empty:
+            mask = comps.drop(columns=["Has CPE"]).astype(str).apply(
+                lambda col: col.str.contains(query, case=False, regex=False)).any(axis=1)
+            comps = comps[mask]
+        st.caption(f"{len(comps)} components")
+        st.dataframe(comps, width="stretch", hide_index=True)
