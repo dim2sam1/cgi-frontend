@@ -27,8 +27,9 @@ def severity_label(finding):
 def prepared(report):
     """Flatten the findings of one report into rows with the fields the UI needs."""
     rows = []
-    for f in (report.get("report") or {}).get("findings") or []:
+    for idx, f in enumerate((report.get("report") or {}).get("findings") or []):
         row = dict(f)
+        row["_id"] = f"{idx}:{f.get('cve_id') or ''}:{f.get('application') or ''}:{f.get('component') or ''}"
         row["severity"] = severity_label(f)
         row["rank"] = SEVERITY_ORDER.get(row["severity"], 0)
         deadline = f.get("patch_deadline")
@@ -41,8 +42,8 @@ def prepared(report):
 
 
 SORTS = {
-    "Severity": lambda r: (r["rank"], r.get("patch_deadline") or ""),
     "Patch deadline": lambda r: r.get("patch_deadline") or "9999-12-31",
+    "Severity": lambda r: (r["rank"], r.get("patch_deadline") or ""),
     "CVE": lambda r: r.get("cve_id") or "",
     "Application": lambda r: (r.get("application") or "").lower(),
     "Component": lambda r: (r.get("component") or "").lower(),
@@ -50,7 +51,7 @@ SORTS = {
 
 
 def filter_and_sort(rows, query="", severities=(), applications=(), components=(), processes=(),
-                    assessments=(), sort_by="Severity", ascending=False):
+                    assessments=(), sort_by="Patch deadline", ascending=True):
     q = query.strip().lower()
     out = []
     for r in rows:
@@ -71,14 +72,26 @@ def filter_and_sort(rows, query="", severities=(), applications=(), components=(
     return sorted(out, key=SORTS[sort_by], reverse=not ascending)
 
 
+def dismiss_issue(issue_id):
+    st.session_state.setdefault("resolved_issues", set()).add(issue_id)
+
+
 def render_card(r):
     with st.container(border=True):
+        head_left, head_right = st.columns([6, 1], vertical_alignment="center")
         badges = [f":{SEVERITY_COLOR.get(r['severity'], 'gray')}-badge[{r['severity']}]"]
         if r.get("version_assessment"):
             badges.append(f":violet-badge[{r['version_assessment'].replace('_', ' ')}]")
         if r["overdue"]:
             badges.append(":orange-badge[Patch deadline passed]")
-        st.markdown(" ".join(badges))
+        head_left.markdown(" ".join(badges))
+        head_right.button(
+            "Resolved",
+            key=f"resolve_{r['_id']}",
+            on_click=dismiss_issue,
+            args=(r["_id"],),
+            width="stretch",
+        )
         st.markdown(f"#### {r.get('component') or '-'} {r.get('installed_version') or ''}")
         cve = r.get("cve_id") or "-"
         title = f"[{cve}]({r['source_url']})" if r.get("source_url") else cve
@@ -89,10 +102,14 @@ def render_card(r):
                    f"Application: **{r.get('application') or '-'}**  \n"
                    f"Component: **{r.get('component') or '-'} {r.get('installed_version') or ''}**")
         arrow.markdown("<h2 style='text-align:center'>➜</h2>", unsafe_allow_html=True)
+        mitigations = r.get("mitigations") or []
         if r.get("fixed_version"):
             right.success(f"**Software to patch**  \n"
                           f"Upgrade **{r.get('component')}** to **{r['fixed_version']}**  \n"
                           f"Then rebuild and redeploy **{r.get('application')}**.")
+        elif mitigations:
+            bullets = "\n".join(f"- {m}" for m in mitigations)
+            right.warning(f"**Mitigations:**\n{bullets}")
         else:
             right.warning("**No fixed version available**  \nApply the containment measures below.")
 
@@ -107,9 +124,9 @@ def render_card(r):
             st.markdown(f"**Risk if missed**  \n{r['risk_if_missed']}")
         if r.get("recommended_action"):
             st.info(f"**Recommended action:** {r['recommended_action']}")
-        if r.get("mitigations"):
+        if r.get("fixed_version") and mitigations:
             with st.expander("Mitigations"):
-                for m in r["mitigations"]:
+                for m in mitigations:
                     st.markdown(f"- {m}")
 
 
@@ -133,11 +150,11 @@ def render_issues(base_url, timeout):
         st.markdown(f":{SEVERITY_COLOR.get(overall, 'gray')}-badge[Overall: {overall}]")
         st.write(body["executive_summary"])
 
-    with st.expander("Filter and sort", expanded=True):
+    with st.expander("Filter and sort", expanded=False):
         a, b, c = st.columns([2, 1, 1])
         query = a.text_input("Search", placeholder="CVE, application, component, process, action", key="iss_q")
         sort_by = b.selectbox("Sort by", list(SORTS), key="iss_sort")
-        ascending = c.toggle("Ascending", value=False, key="iss_asc")
+        ascending = c.toggle("Ascending", value=True, key="iss_asc")
         d, e, f = st.columns(3)
         severities = d.multiselect("Severity", list(SEVERITY_ORDER), key="iss_sev")
         applications = e.multiselect("Application", sorted({r["application"] for r in rows if r.get("application")}), key="iss_app")
@@ -145,14 +162,36 @@ def render_issues(base_url, timeout):
         g, h = st.columns(2)
         processes = g.multiselect("Business process", sorted({r["business_process"] for r in rows if r.get("business_process")}), key="iss_proc")
         assessments = h.multiselect("Version assessment", sorted({r["version_assessment"] for r in rows if r.get("version_assessment")}), key="iss_assess")
-    shown = filter_and_sort(rows, query, severities, applications, components, processes, assessments, sort_by, ascending)
+    resolved_ids = st.session_state.setdefault("resolved_issues", set())
+    active_rows = [r for r in rows if r["_id"] not in resolved_ids]
+    shown = filter_and_sort(active_rows, query, severities, applications, components, processes, assessments, sort_by, ascending)
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Shown", f"{len(shown)} / {len(rows)}")
-    k2.metric("Critical", sum(r["severity"] == "Critical" for r in shown))
+    st.markdown(
+        """<style>
+        .st-key-critical_kpi [data-testid="stMetric"] {
+            background-color: rgba(255, 75, 75, 0.14);
+            border: 1px solid rgba(255, 75, 75, 0.5);
+            border-radius: 0.5rem;
+            padding: 0.5rem 0.75rem;
+        }
+        .st-key-critical_kpi [data-testid="stMetricLabel"],
+        .st-key-critical_kpi [data-testid="stMetricLabel"] *,
+        .st-key-critical_kpi [data-testid="stMetricValue"],
+        .st-key-critical_kpi [data-testid="stMetricValue"] * {
+            color: #ff4b4b;
+        }
+        </style>""",
+        unsafe_allow_html=True,
+    )
+    k1, k2, k3, k4 = st.columns(4, vertical_alignment="center")
+    k1.metric("Shown", f"{len(shown)} / {len(active_rows)}")
+    with k2.container(key="critical_kpi"):
+        st.metric("Critical", sum(r["severity"] == "Critical" for r in shown))
     k3.metric("No fix available", sum(not r.get("fixed_version") for r in shown))
     k4.metric("Deadline passed", sum(r["overdue"] for r in shown))
-    if not shown:
+    if not active_rows and rows:
+        st.success("All issues have been marked as resolved.")
+    elif not shown:
         st.info("No issues match the current filters.")
     for r in shown:
         render_card(r)

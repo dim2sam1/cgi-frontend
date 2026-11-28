@@ -14,7 +14,20 @@ from issues import render_issues
 API_URL = os.environ.get("SBOM_API_URL", "https://cgi-s3-client.onrender.com").rstrip("/")
 TIMEOUT = 90  # Render free instances can take a while to wake up
 
-st.set_page_config(page_title="CGI SBOM Overview", layout="wide")
+st.set_page_config(page_title="Patch Radar for P(r)omelo Bank", layout="wide")
+st.markdown(
+    """<style>
+    header[data-testid="stHeader"],
+    [data-testid="stToolbar"],
+    [data-testid="stDecoration"] {
+        display: none;
+    }
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 2rem;
+    }
+    </style>""",
+    unsafe_allow_html=True,
+)
 
 
 SBOM_TTL = 60  # seconds before a finished SBOM fetch is refreshed
@@ -135,7 +148,7 @@ def component_rows(entry):
     return rows
 
 
-st.title("CGI SBOM Overview")
+st.title("Patch Radar for P(r)omelo Bank")
 tab_issues, tab_software, tab_sources = st.tabs(["Issues", "Softwares", "Sources"])
 
 # 1. Security report first (blocking, it is the landing tab)
